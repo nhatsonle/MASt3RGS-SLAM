@@ -74,7 +74,21 @@ def relocalization(frame, keyframes, factor_graph, retrieval_database):
         return successful_loop_closure
 
 
-def run_backend(states, keyframes):
+def publish_gs_pose_updates(states, keyframes, gs_queue, unique_idx):
+    if gs_queue is None or unique_idx is None:
+        return
+    idx_list = unique_idx.detach().cpu().tolist()
+    if len(idx_list) == 0:
+        return
+    poses = [keyframes[int(i)].T_WC.data.clone().cpu() for i in idx_list]
+    try:
+        gs_queue.put_nowait({"type": "pose_update", "keyframe_ids": idx_list, "T_WC": poses})
+    except queue.Full:
+        with states.lock:
+            states.gs_queue_drops.value += 1
+
+
+def run_backend(states, keyframes, gs_queue=None, gs_cfg=None):
     mode = states.get_mode()
     if mode == Mode.INIT or states.is_paused():
         return
@@ -128,6 +142,8 @@ def run_backend(states, keyframes):
         factor_graph.solve_GN_calib()
     else:
         factor_graph.solve_GN_rays()
+    if gs_queue is not None and gs_cfg is not None and gs_cfg.get("pose_sync_mode", "keyframe_only") == "keyframe_only":
+        publish_gs_pose_updates(states, keyframes, gs_queue, factor_graph.get_unique_kf_idx())
 
     with states.lock:
         if len(states.global_optimizer_tasks) > 0:
@@ -147,6 +163,7 @@ def enqueue_gs_keyframe(states, keyframes, gs_queue, force=False):
         "type": "keyframe",
         "keyframe_id": int(kf_idx),
         "T_WC": kf.T_WC.data.clone().cpu(),
+        "img_shape": kf.img_shape.clone().cpu(),
         "X_canon": kf.X_canon.clone().cpu(),
         "C": kf.get_average_conf().clone().cpu(),
         "uimg": kf.uimg.clone().cpu(),
@@ -345,7 +362,11 @@ if __name__ == "__main__":
                 except queue.Full:
                     pass
 
-        run_backend(states, keyframes)
+        if gs_enabled:
+            with states.lock:
+                states.gs_mapper_alive.value = int(gs_shared_state["mapper_alive"].value)
+                states.gs_last_num_gaussians.value = int(gs_shared_state["num_gaussians"].value)
+        run_backend(states, keyframes, gs_queue=gs_queue, gs_cfg=gs_cfg)
 
         # log time
         if i % 30 == 0:

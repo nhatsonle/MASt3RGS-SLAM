@@ -66,7 +66,12 @@ gaussian_mapping:
   export_format: splat # splat, ply
   mixed_precision: fp16 # fp16, fp32
   max_gaussians: 500000
+  optim_steps_per_kf: 5
+  max_kf_cache: 8
+  lr_means: 1e-3
+  lr_feat: 1e-3
   prune_every_n_keyframes: 5
   prune_opacity_threshold: 0.01
   memory_guard_gb: 7.0
+  memory_resume_gb: 6.5
   heavy_prune_on_memory_guard: True

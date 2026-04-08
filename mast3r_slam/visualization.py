@@ -36,6 +36,7 @@ class WindowMsg:
     is_paused: bool = False
     next: bool = False
     C_conf_threshold: float = 1.5
+    show_gs_overlay: bool = False
 
 
 class Window(WindowEvents):
@@ -86,6 +87,7 @@ class Window(WindowEvents):
         self.show_keyframe = True
         self.show_curr_pointmap = True
         self.show_axis = True
+        self.show_gs_overlay = False
 
         self.textures = dict()
         self.mtime = self.pointmap_prog.extra["meta"].resolved_path.stat().st_mtime
@@ -299,6 +301,8 @@ class Window(WindowEvents):
             "show_curr_pointmap", self.show_curr_pointmap
         )
         _, self.show_axis = imgui.checkbox("show_axis", self.show_axis)
+        _, self.show_gs_overlay = imgui.checkbox("show_gs_overlay", self.show_gs_overlay)
+        new_state.show_gs_overlay = self.show_gs_overlay
         _, self.line_thickness = imgui.drag_float(
             "line_thickness", self.line_thickness, 0.1, 10, 0.5
         )
@@ -308,6 +312,15 @@ class Window(WindowEvents):
         )
 
         imgui.spacing()
+        if self.show_gs_overlay:
+            with self.states.lock:
+                mapper_alive = bool(self.states.gs_mapper_alive.value)
+                num_gaussians = int(self.states.gs_last_num_gaussians.value)
+                queue_drops = int(self.states.gs_queue_drops.value)
+            imgui.text(f"GS mapper alive: {mapper_alive}")
+            imgui.text(f"GS gaussians: {num_gaussians}")
+            imgui.text(f"GS queue drops: {queue_drops}")
+            imgui.spacing()
 
         gui_size = imgui.get_content_region_available()
         scale = gui_size[0] / self.curr_img.texture.size[0]

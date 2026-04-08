@@ -22,21 +22,30 @@ class GaussianMapper:
     def __init__(self, cfg, state_dict):
         self.cfg = cfg
         self.state = state_dict
-        self.means = np.zeros((0, 3), dtype=np.float32)
-        self.colors = np.zeros((0, 3), dtype=np.float32)
-        self.opacities = np.zeros((0, 1), dtype=np.float32)
-        self.scales = np.zeros((0, 3), dtype=np.float32)
-        self.quats = np.zeros((0, 4), dtype=np.float32)
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.dtype = torch.float16 if (cfg["mixed_precision"] == "fp16" and self.device == "cuda") else torch.float32
+        self.means = torch.empty((0, 3), device=self.device, dtype=torch.float32)
+        self.colors = torch.empty((0, 3), device=self.device, dtype=self.dtype)
+        self.opacities = torch.empty((0, 1), device=self.device, dtype=self.dtype)
+        self.scales = torch.empty((0, 3), device=self.device, dtype=self.dtype)
+        self.quats = torch.empty((0, 4), device=self.device, dtype=self.dtype)
         self.last_pruned_kf = -1
         self.last_kf_id = -1
+        self.kf_cache = {}
+        self.kf_poses = {}
         self.gsplat_available = False
+        self.gs_rasterization = None
         with contextlib.suppress(Exception):
-            import gsplat  # noqa: F401
-
+            from gsplat import rasterization  # type: ignore
+            self.gs_rasterization = rasterization
             self.gsplat_available = True
+        self.lr_means = float(cfg.get("lr_means", 1e-3))
+        self.lr_feat = float(cfg.get("lr_feat", 1e-3))
+        self.optim_steps_per_kf = int(cfg.get("optim_steps_per_kf", 5))
+        self.max_kf_cache = int(cfg.get("max_kf_cache", 8))
 
     def _prune(self, opacity_threshold):
-        if self.opacities.shape[0] == 0:
+        if self.opacities.numel() == 0:
             return
         keep = self.opacities[:, 0] >= opacity_threshold
         self.means = self.means[keep]
@@ -47,55 +56,146 @@ class GaussianMapper:
 
     def _heavy_prune(self):
         # Heavy prune keeps only high-opacity half.
-        if self.opacities.shape[0] == 0:
+        if self.opacities.numel() == 0:
             return
-        quantile = np.quantile(self.opacities[:, 0], 0.5)
-        self._prune(max(self.cfg["prune_opacity_threshold"], float(quantile)))
+        quantile = float(torch.quantile(self.opacities[:, 0].float(), 0.5).item())
+        self._prune(max(self.cfg["prune_opacity_threshold"], quantile))
+
+    def _build_intrinsics(self, h, w):
+        # Weak-prior pinhole for raster training if calibrated K is unavailable.
+        f = float(max(h, w))
+        K = torch.tensor(
+            [[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1.0]],
+            device=self.device,
+            dtype=torch.float32,
+        )
+        return K
+
+    def _train_latest(self):
+        if (
+            (not self.gsplat_available)
+            or self.gs_rasterization is None
+            or self.means.shape[0] == 0
+            or len(self.kf_cache) == 0
+        ):
+            return
+        latest_kf = sorted(self.kf_cache.keys())[-1]
+        sample = self.kf_cache[latest_kf]
+        img = sample["img"].to(self.device, dtype=self.dtype)
+        h, w = img.shape[0], img.shape[1]
+        T_WC = sample["T_WC"].to(self.device, dtype=torch.float32)
+        viewmat = torch.linalg.inv(T_WC).unsqueeze(0)
+        K = self._build_intrinsics(h, w).unsqueeze(0)
+
+        means = torch.nn.Parameter(self.means)
+        colors = torch.nn.Parameter(self.colors)
+        opacities = torch.nn.Parameter(self.opacities)
+        scales = torch.nn.Parameter(self.scales)
+        quats = torch.nn.Parameter(self.quats)
+        optimizer = torch.optim.Adam(
+            [
+                {"params": [means], "lr": self.lr_means},
+                {"params": [colors, opacities, scales, quats], "lr": self.lr_feat},
+            ]
+        )
+
+        amp_ctx = (
+            torch.autocast(device_type="cuda", dtype=torch.float16)
+            if (self.dtype == torch.float16 and self.device == "cuda")
+            else contextlib.nullcontext()
+        )
+        for _ in range(self.optim_steps_per_kf):
+            optimizer.zero_grad(set_to_none=True)
+            with amp_ctx:
+                rgb, _, _ = self.gs_rasterization(
+                    means=means,
+                    quats=quats,
+                    scales=torch.clamp(scales, 1e-4, 1.0),
+                    opacities=torch.sigmoid(opacities),
+                    colors=torch.clamp(colors, 0.0, 1.0),
+                    viewmats=viewmat,
+                    Ks=K,
+                    width=int(w),
+                    height=int(h),
+                )
+                pred = rgb[0]
+                loss = torch.mean(torch.abs(pred - img))
+            loss.backward()
+            optimizer.step()
+
+        self.means = means.detach().float()
+        self.colors = torch.clamp(colors.detach(), 0.0, 1.0).to(self.dtype)
+        self.opacities = opacities.detach().to(self.dtype)
+        self.scales = torch.clamp(scales.detach(), 1e-4, 1.0).to(self.dtype)
+        self.quats = quats.detach().to(self.dtype)
 
     def _append_keyframe(self, msg):
         kf_id = int(msg["keyframe_id"])
         if kf_id <= self.last_kf_id:
             return
         self.last_kf_id = kf_id
-        X = _to_numpy(msg["X_canon"]).reshape(-1, 3)
-        C = _to_numpy(msg["C"]).reshape(-1, 1)
-        rgb = _to_numpy(msg["uimg"]).reshape(-1, 3).astype(np.float32)
+        X = torch.as_tensor(_to_numpy(msg["X_canon"]).reshape(-1, 3), device=self.device, dtype=torch.float32)
+        C = torch.as_tensor(_to_numpy(msg["C"]).reshape(-1, 1), device=self.device, dtype=self.dtype)
+        rgb = torch.as_tensor(
+            _to_numpy(msg["uimg"]).reshape(-1, 3).astype(np.float32),
+            device=self.device,
+            dtype=self.dtype,
+        )
         valid = C[:, 0] > 0
-        if np.count_nonzero(valid) == 0:
+        if int(valid.sum().item()) == 0:
             return
         X = X[valid]
         C = C[valid]
         rgb = rgb[valid]
-        free_slots = max(self.cfg["max_gaussians"] - self.means.shape[0], 0)
+        free_slots = max(int(self.cfg["max_gaussians"]) - int(self.means.shape[0]), 0)
         if free_slots <= 0:
             return
-        take_n = min(free_slots, X.shape[0])
-        if take_n < X.shape[0]:
+        take_n = min(free_slots, int(X.shape[0]))
+        if take_n < int(X.shape[0]):
             # Favor higher confidence points under memory pressure.
-            sel = np.argsort(C[:, 0])[-take_n:]
+            sel = torch.topk(C[:, 0].float(), k=take_n).indices
             X, C, rgb = X[sel], C[sel], rgb[sel]
-        self.means = np.concatenate([self.means, X], axis=0)
-        self.colors = np.concatenate([self.colors, rgb], axis=0)
-        self.opacities = np.concatenate(
-            [self.opacities, np.clip(C, 0.0, 1.0).astype(np.float32)], axis=0
+        self.means = torch.cat([self.means, X], dim=0)
+        self.colors = torch.cat([self.colors, rgb], dim=0)
+        self.opacities = torch.cat([self.opacities, torch.clamp(C, 0.0, 1.0)], dim=0)
+        self.scales = torch.cat(
+            [self.scales, torch.full((X.shape[0], 3), 0.01, device=self.device, dtype=self.dtype)],
+            dim=0,
         )
-        self.scales = np.concatenate(
-            [self.scales, np.full((X.shape[0], 3), 0.01, dtype=np.float32)], axis=0
-        )
-        q = np.zeros((X.shape[0], 4), dtype=np.float32)
+        q = torch.zeros((X.shape[0], 4), device=self.device, dtype=self.dtype)
         q[:, 0] = 1.0
-        self.quats = np.concatenate([self.quats, q], axis=0)
+        self.quats = torch.cat([self.quats, q], dim=0)
+        self.kf_cache[kf_id] = {
+            "img": torch.as_tensor(_to_numpy(msg["uimg"]), device="cpu", dtype=torch.float32),
+            "T_WC": torch.as_tensor(_to_numpy(msg["T_WC"]), device="cpu", dtype=torch.float32),
+        }
+        self.kf_poses[kf_id] = self.kf_cache[kf_id]["T_WC"]
+        while len(self.kf_cache) > self.max_kf_cache:
+            old = sorted(self.kf_cache.keys())[0]
+            self.kf_cache.pop(old, None)
 
         prune_every = int(self.cfg["prune_every_n_keyframes"])
         if prune_every > 0 and (kf_id % prune_every == 0) and kf_id != self.last_pruned_kf:
             self._prune(float(self.cfg["prune_opacity_threshold"]))
             self.last_pruned_kf = kf_id
+        self._train_latest()
+
+    def _update_poses(self, msg):
+        ids = msg.get("keyframe_ids", [])
+        mats = msg.get("T_WC", [])
+        for idx, T in zip(ids, mats):
+            self.kf_poses[int(idx)] = torch.as_tensor(_to_numpy(T), device="cpu", dtype=torch.float32)
 
     def _export(self, out_path, export_format):
+        means = self.means.detach().float().cpu().numpy()
+        colors = self.colors.detach().float().cpu().numpy()
+        opacities = self.opacities.detach().float().cpu().numpy()
+        scales = self.scales.detach().float().cpu().numpy()
+        quats = self.quats.detach().float().cpu().numpy()
         if export_format == "ply":
-            save_gaussian_ply(out_path, self.means, self.colors)
+            save_gaussian_ply(out_path, means, colors)
             return
-        save_splat(out_path, self.means, self.scales, self.quats, self.opacities, self.colors)
+        save_splat(out_path, means, scales, quats, opacities, colors)
 
     def loop(self, task_queue):
         while True:
@@ -113,6 +213,8 @@ class GaussianMapper:
                 self._heavy_prune()
             elif typ == "keyframe":
                 self._append_keyframe(msg)
+            elif typ == "pose_update":
+                self._update_poses(msg)
             elif typ == "export":
                 self._export(pathlib.Path(msg["path"]), msg["format"])
 
