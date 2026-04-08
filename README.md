@@ -94,6 +94,30 @@ python main.py --dataset <path/to/video>.mp4 --config config/base.yaml --calib c
 python main.py --dataset <path/to/folder> --config config/base.yaml --calib config/intrinsics.yaml
 ```
 
+## Running with 3D Gaussian Splatting (headless)
+Install gsplat first:
+```
+pip install gsplat
+```
+
+Run with the RTX 4060 preset in no-viz mode:
+```
+python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060.yaml --no-viz
+```
+
+Expected outputs:
+- Dense baseline point map: `logs/<run>/<seq>.ply`
+- Gaussian output (default): `logs/<run>/<seq>.splat`
+
+Optional export override:
+```
+python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060.yaml --no-viz --gs-export-format ply
+```
+
+At shutdown, the process prints GS telemetry in stdout:
+- `[GS][summary]` with gaussian count, queue drops, prune/memory-guard counters
+- `[GS][train]` with training steps, prune events, and latest render loss
+
 ## Downloading Dataset
 ### TUM-RGBD Dataset
 ```

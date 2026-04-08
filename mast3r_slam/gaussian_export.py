@@ -6,14 +6,15 @@ from plyfile import PlyData, PlyElement
 def save_splat(path, means, scales, quats, opacities, colors):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        path,
-        means=np.asarray(means, dtype=np.float32),
-        scales=np.asarray(scales, dtype=np.float32),
-        quats=np.asarray(quats, dtype=np.float32),
-        opacities=np.asarray(opacities, dtype=np.float32),
-        colors=np.asarray(colors, dtype=np.float32),
-    )
+    with open(path, "wb") as f:
+        np.savez_compressed(
+            f,
+            means=np.asarray(means, dtype=np.float32),
+            scales=np.asarray(scales, dtype=np.float32),
+            quats=np.asarray(quats, dtype=np.float32),
+            opacities=np.asarray(opacities, dtype=np.float32),
+            colors=np.asarray(colors, dtype=np.float32),
+        )
 
 
 def save_gaussian_ply(path, means, colors):

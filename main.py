@@ -26,6 +26,7 @@ from mast3r_slam.multiprocess_utils import new_queue, try_get_msg
 from mast3r_slam.tracker import FrameTracker
 from mast3r_slam.visualization import WindowMsg, run_visualization
 import torch.multiprocessing as mp
+from mast3r_slam.lietorch_utils import as_SE3
 
 
 def relocalization(frame, keyframes, factor_graph, retrieval_database):
@@ -80,7 +81,7 @@ def publish_gs_pose_updates(states, keyframes, gs_queue, unique_idx):
     idx_list = unique_idx.detach().cpu().tolist()
     if len(idx_list) == 0:
         return
-    poses = [keyframes[int(i)].T_WC.data.clone().cpu() for i in idx_list]
+    poses = [as_SE3(keyframes[int(i)].T_WC).matrix().clone().cpu() for i in idx_list]
     try:
         gs_queue.put_nowait({"type": "pose_update", "keyframe_ids": idx_list, "T_WC": poses})
     except queue.Full:
@@ -159,14 +160,26 @@ def enqueue_gs_keyframe(states, keyframes, gs_queue, force=False):
     if (not force) and states.gs_last_keyframe_sent.value >= kf_idx:
         return
     kf = keyframes[kf_idx]
+    gs_downsample = int(config.get("gaussian_mapping", {}).get("input_downsample", 1))
+    gs_downsample = max(gs_downsample, 1)
+    h, w = kf.img_shape.flatten().tolist()
+    h = int(h)
+    w = int(w)
+    X = kf.X_canon.view(h, w, 3)
+    C = kf.get_average_conf().view(h, w, 1)
+    U = kf.uimg
+    if gs_downsample > 1:
+        X = X[::gs_downsample, ::gs_downsample]
+        C = C[::gs_downsample, ::gs_downsample]
+        U = U[::gs_downsample, ::gs_downsample]
     msg = {
         "type": "keyframe",
         "keyframe_id": int(kf_idx),
-        "T_WC": kf.T_WC.data.clone().cpu(),
-        "img_shape": kf.img_shape.clone().cpu(),
-        "X_canon": kf.X_canon.clone().cpu(),
-        "C": kf.get_average_conf().clone().cpu(),
-        "uimg": kf.uimg.clone().cpu(),
+        "T_WC": as_SE3(kf.T_WC).matrix().clone().cpu(),
+        "img_shape": torch.tensor([[X.shape[0], X.shape[1]]], device=X.device).clone().cpu(),
+        "X_canon": X.contiguous().view(-1, 3).clone().cpu(),
+        "C": C.contiguous().view(-1, 1).clone().cpu(),
+        "uimg": U.contiguous().clone().cpu(),
     }
     try:
         gs_queue.put_nowait(msg)
@@ -221,11 +234,13 @@ if __name__ == "__main__":
             intrinsics["calibration"],
         )
 
-    keyframes = SharedKeyframes(manager, h, w)
+    keyframe_buffer = int(config["dataset"].get("keyframe_buffer", 128))
+    keyframes = SharedKeyframes(manager, h, w, buffer=keyframe_buffer)
     states = SharedStates(manager, h, w)
     gs_shared_state = create_gaussian_shared_state(manager)
     gs_queue = None
     gs_proc = None
+    gs_additions_enabled = True
 
     if not args.no_viz:
         viz = mp.Process(
@@ -349,16 +364,35 @@ if __name__ == "__main__":
                     if kf_idx > 0 and kf_idx % int(gs_cfg["prune_every_n_keyframes"]) == 0:
                         try:
                             gs_queue.put_nowait({"type": "heavy_prune"})
+                            with states.lock:
+                                states.gs_heavy_prune_requests.value += 1
                         except queue.Full:
                             pass
 
         if gs_enabled and torch.cuda.is_available():
             mem_gb = torch.cuda.memory_allocated() / (1024**3)
-            if mem_gb > float(gs_cfg.get("memory_guard_gb", 7.0)) and bool(
-                gs_cfg.get("heavy_prune_on_memory_guard", True)
-            ):
+            mem_guard = float(gs_cfg.get("memory_guard_gb", 7.0))
+            mem_resume = float(gs_cfg.get("memory_resume_gb", mem_guard - 0.5))
+            if mem_gb > mem_guard:
+                with states.lock:
+                    states.gs_memory_guard_triggers.value += 1
+                if gs_additions_enabled:
+                    gs_additions_enabled = False
+                    try:
+                        gs_queue.put_nowait({"type": "allow_new_gaussians", "value": False})
+                    except queue.Full:
+                        pass
+                if bool(gs_cfg.get("heavy_prune_on_memory_guard", True)):
+                    try:
+                        gs_queue.put_nowait({"type": "heavy_prune"})
+                        with states.lock:
+                            states.gs_heavy_prune_requests.value += 1
+                    except queue.Full:
+                        pass
+            elif (not gs_additions_enabled) and mem_gb < mem_resume:
+                gs_additions_enabled = True
                 try:
-                    gs_queue.put_nowait({"type": "heavy_prune"})
+                    gs_queue.put_nowait({"type": "allow_new_gaussians", "value": True})
                 except queue.Full:
                     pass
 
@@ -388,7 +422,7 @@ if __name__ == "__main__":
         )
         if gs_enabled and gs_queue is not None:
             export_format = args.gs_export_format or gs_cfg.get("export_format", "splat")
-            ext = "npz" if export_format == "splat" else "ply"
+            ext = "splat" if export_format == "splat" else "ply"
             gs_output = save_dir / f"{seq_name}.{ext}"
             gs_queue.put({"type": "export", "path": str(gs_output), "format": export_format})
     if save_frames:
@@ -400,6 +434,22 @@ if __name__ == "__main__":
             cv2.imwrite(f"{savedir}/{i}.png", frame)
 
     print("done")
+    if gs_enabled:
+        with states.lock:
+            print(
+                "[GS][summary]",
+                f"mapper_alive={states.gs_mapper_alive.value}",
+                f"num_gaussians={states.gs_last_num_gaussians.value}",
+                f"queue_drops={states.gs_queue_drops.value}",
+                f"heavy_prune_requests={states.gs_heavy_prune_requests.value}",
+                f"memory_guard_triggers={states.gs_memory_guard_triggers.value}",
+            )
+        print(
+            "[GS][train]",
+            f"train_steps={gs_shared_state['train_steps'].value}",
+            f"prune_events={gs_shared_state['prune_events'].value}",
+            f"last_loss={gs_shared_state['last_loss'].value:.6f}",
+        )
     if gs_queue is not None:
         gs_queue.put({"type": "shutdown"})
     if gs_proc is not None:

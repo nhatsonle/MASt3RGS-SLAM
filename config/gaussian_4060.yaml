@@ -6,13 +6,14 @@ dataset:
 gaussian_mapping:
   enabled: True
   update_on_keyframes_only: True
-  queue_size: 4
+  input_downsample: 2
+  queue_size: 2
   pose_sync_mode: keyframe_only
   export_format: splat
   mixed_precision: fp16
-  max_gaussians: 400000
-  optim_steps_per_kf: 4
-  max_kf_cache: 6
+  max_gaussians: 200000
+  optim_steps_per_kf: 2
+  max_kf_cache: 4
   lr_means: 8e-4
   lr_feat: 8e-4
   prune_every_n_keyframes: 5

@@ -7,6 +7,12 @@ import torch
 
 from mast3r_slam.gaussian_export import save_gaussian_ply, save_splat
 
+try:
+    # Explicit gsplat import for rasterization/training backend.
+    from gsplat import rasterization as gsplat_rasterization  # type: ignore
+except Exception:
+    gsplat_rasterization = None
+
 
 def _to_numpy(t):
     if t is None:
@@ -33,16 +39,21 @@ class GaussianMapper:
         self.last_kf_id = -1
         self.kf_cache = {}
         self.kf_poses = {}
-        self.gsplat_available = False
-        self.gs_rasterization = None
-        with contextlib.suppress(Exception):
-            from gsplat import rasterization  # type: ignore
-            self.gs_rasterization = rasterization
-            self.gsplat_available = True
+        self.gs_rasterization = gsplat_rasterization
+        self.allow_new_gaussians = True
+        self.gsplat_available = self.gs_rasterization is not None
         self.lr_means = float(cfg.get("lr_means", 1e-3))
         self.lr_feat = float(cfg.get("lr_feat", 1e-3))
         self.optim_steps_per_kf = int(cfg.get("optim_steps_per_kf", 5))
         self.max_kf_cache = int(cfg.get("max_kf_cache", 8))
+        self.owner_kf = torch.empty((0,), device=self.device, dtype=torch.long)
+
+    def _transform_points(self, T, X):
+        if T.ndim == 3:
+            T = T[0]
+        R = T[:3, :3]
+        t = T[:3, 3]
+        return (X @ R.transpose(0, 1)) + t
 
     def _prune(self, opacity_threshold):
         if self.opacities.numel() == 0:
@@ -53,6 +64,8 @@ class GaussianMapper:
         self.opacities = self.opacities[keep]
         self.scales = self.scales[keep]
         self.quats = self.quats[keep]
+        self.owner_kf = self.owner_kf[keep]
+        self.state["prune_events"].value += 1
 
     def _heavy_prune(self):
         # Heavy prune keeps only high-opacity half.
@@ -104,24 +117,30 @@ class GaussianMapper:
             if (self.dtype == torch.float16 and self.device == "cuda")
             else contextlib.nullcontext()
         )
-        for _ in range(self.optim_steps_per_kf):
-            optimizer.zero_grad(set_to_none=True)
-            with amp_ctx:
-                rgb, _, _ = self.gs_rasterization(
-                    means=means,
-                    quats=quats,
-                    scales=torch.clamp(scales, 1e-4, 1.0),
-                    opacities=torch.sigmoid(opacities),
-                    colors=torch.clamp(colors, 0.0, 1.0),
-                    viewmats=viewmat,
-                    Ks=K,
-                    width=int(w),
-                    height=int(h),
-                )
-                pred = rgb[0]
-                loss = torch.mean(torch.abs(pred - img))
-            loss.backward()
-            optimizer.step()
+        try:
+            for _ in range(self.optim_steps_per_kf):
+                optimizer.zero_grad(set_to_none=True)
+                with amp_ctx:
+                    rgb, _, _ = self.gs_rasterization(
+                        means=means,
+                        quats=quats,
+                        scales=torch.clamp(scales, 1e-4, 1.0),
+                        opacities=torch.sigmoid(opacities),
+                        colors=torch.clamp(colors, 0.0, 1.0),
+                        viewmats=viewmat,
+                        Ks=K,
+                        width=int(w),
+                        height=int(h),
+                    )
+                    pred = rgb[0]
+                    loss = torch.mean(torch.abs(pred - img))
+                loss.backward()
+                optimizer.step()
+                self.state["last_loss"].value = float(loss.detach().float().item())
+                self.state["train_steps"].value += 1
+        except Exception:
+            # Keep SLAM alive if gsplat API/runtime differs across versions.
+            return
 
         self.means = means.detach().float()
         self.colors = torch.clamp(colors.detach(), 0.0, 1.0).to(self.dtype)
@@ -134,6 +153,8 @@ class GaussianMapper:
         if kf_id <= self.last_kf_id:
             return
         self.last_kf_id = kf_id
+        if not self.allow_new_gaussians:
+            return
         X = torch.as_tensor(_to_numpy(msg["X_canon"]).reshape(-1, 3), device=self.device, dtype=torch.float32)
         C = torch.as_tensor(_to_numpy(msg["C"]).reshape(-1, 1), device=self.device, dtype=self.dtype)
         rgb = torch.as_tensor(
@@ -165,6 +186,13 @@ class GaussianMapper:
         q = torch.zeros((X.shape[0], 4), device=self.device, dtype=self.dtype)
         q[:, 0] = 1.0
         self.quats = torch.cat([self.quats, q], dim=0)
+        T_WC = torch.as_tensor(_to_numpy(msg["T_WC"]), device=self.device, dtype=torch.float32)
+        X_world = self._transform_points(T_WC, X)
+        self.means[-X.shape[0] :] = X_world
+        self.owner_kf = torch.cat(
+            [self.owner_kf, torch.full((X.shape[0],), kf_id, device=self.device, dtype=torch.long)],
+            dim=0,
+        )
         self.kf_cache[kf_id] = {
             "img": torch.as_tensor(_to_numpy(msg["uimg"]), device="cpu", dtype=torch.float32),
             "T_WC": torch.as_tensor(_to_numpy(msg["T_WC"]), device="cpu", dtype=torch.float32),
@@ -184,7 +212,16 @@ class GaussianMapper:
         ids = msg.get("keyframe_ids", [])
         mats = msg.get("T_WC", [])
         for idx, T in zip(ids, mats):
-            self.kf_poses[int(idx)] = torch.as_tensor(_to_numpy(T), device="cpu", dtype=torch.float32)
+            kid = int(idx)
+            T_new_cpu = torch.as_tensor(_to_numpy(T), device="cpu", dtype=torch.float32)
+            if kid in self.kf_poses:
+                T_old = self.kf_poses[kid].to(self.device, dtype=torch.float32)
+                T_new = T_new_cpu.to(self.device, dtype=torch.float32)
+                delta = T_new @ torch.linalg.inv(T_old)
+                owned = self.owner_kf == kid
+                if owned.any():
+                    self.means[owned] = self._transform_points(delta, self.means[owned])
+            self.kf_poses[kid] = T_new_cpu
 
     def _export(self, out_path, export_format):
         means = self.means.detach().float().cpu().numpy()
@@ -211,6 +248,8 @@ class GaussianMapper:
                 return
             if typ == "heavy_prune":
                 self._heavy_prune()
+            elif typ == "allow_new_gaussians":
+                self.allow_new_gaussians = bool(msg.get("value", True))
             elif typ == "keyframe":
                 self._append_keyframe(msg)
             elif typ == "pose_update":
@@ -223,6 +262,11 @@ class GaussianMapper:
 
 
 def run_gaussian_mapper(cfg, task_queue, shared_state):
+    if gsplat_rasterization is None:
+        raise ImportError(
+            "gsplat is required for Gaussian training/rasterization. "
+            "Install it via `pip install gsplat`."
+        )
     mapper = GaussianMapper(cfg, shared_state)
     with torch.no_grad():
         # Keep mapper ops lightweight; AMP scope reserved for gsplat steps.

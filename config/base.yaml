@@ -4,6 +4,7 @@ dataset:
   subsample: 1
   img_downsample: 1
   img_size: 512
+  keyframe_buffer: 128
   center_principle_point: True
 
 matching:
@@ -61,6 +62,7 @@ reloc:
 gaussian_mapping:
   enabled: False
   update_on_keyframes_only: True
+  input_downsample: 2
   queue_size: 6
   pose_sync_mode: keyframe_only
   export_format: splat # splat, ply

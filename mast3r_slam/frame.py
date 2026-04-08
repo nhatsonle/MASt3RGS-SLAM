@@ -140,6 +140,8 @@ class SharedStates:
         self.gs_mapper_alive = manager.Value("i", 0)
         self.gs_last_num_gaussians = manager.Value("i", 0)
         self.gs_last_prune_keyframe = manager.Value("i", -1)
+        self.gs_heavy_prune_requests = manager.Value("i", 0)
+        self.gs_memory_guard_triggers = manager.Value("i", 0)
 
         self.feat_dim = 1024
         self.num_patches = h * w // (16 * 16)
