@@ -1,6 +1,7 @@
 import argparse
 import datetime
 import pathlib
+import queue
 import sys
 import time
 import cv2
@@ -13,6 +14,8 @@ from mast3r_slam.global_opt import FactorGraph
 from mast3r_slam.config import load_config, config, set_global_config
 from mast3r_slam.dataloader import Intrinsics, load_dataset
 import mast3r_slam.evaluate as eval
+from mast3r_slam.gaussian_mapper import run_gaussian_mapper
+from mast3r_slam.gaussian_state import create_gaussian_shared_state
 from mast3r_slam.frame import Mode, SharedKeyframes, SharedStates, create_frame
 from mast3r_slam.mast3r_utils import (
     load_mast3r,
@@ -131,6 +134,33 @@ def run_backend(states, keyframes):
             idx = states.global_optimizer_tasks.pop(0)
 
 
+def enqueue_gs_keyframe(states, keyframes, gs_queue, force=False):
+    if gs_queue is None:
+        return
+    kf_idx = len(keyframes) - 1
+    if kf_idx < 0:
+        return
+    if (not force) and states.gs_last_keyframe_sent.value >= kf_idx:
+        return
+    kf = keyframes[kf_idx]
+    msg = {
+        "type": "keyframe",
+        "keyframe_id": int(kf_idx),
+        "T_WC": kf.T_WC.data.clone().cpu(),
+        "X_canon": kf.X_canon.clone().cpu(),
+        "C": kf.get_average_conf().clone().cpu(),
+        "uimg": kf.uimg.clone().cpu(),
+    }
+    try:
+        gs_queue.put_nowait(msg)
+    except queue.Full:
+        with states.lock:
+            states.gs_queue_drops.value += 1
+    else:
+        with states.lock:
+            states.gs_last_keyframe_sent.value = kf_idx
+
+
 if __name__ == "__main__":
     mp.set_start_method("spawn")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -145,6 +175,8 @@ if __name__ == "__main__":
     parser.add_argument("--save-as", default="default")
     parser.add_argument("--no-viz", action="store_true")
     parser.add_argument("--calib", default="")
+    parser.add_argument("--gs-enable", action="store_true")
+    parser.add_argument("--gs-export-format", choices=["splat", "ply"], default="")
 
     args = parser.parse_args()
 
@@ -174,6 +206,9 @@ if __name__ == "__main__":
 
     keyframes = SharedKeyframes(manager, h, w)
     states = SharedStates(manager, h, w)
+    gs_shared_state = create_gaussian_shared_state(manager)
+    gs_queue = None
+    gs_proc = None
 
     if not args.no_viz:
         viz = mp.Process(
@@ -213,6 +248,15 @@ if __name__ == "__main__":
 
     factor_graph = FactorGraph(model, keyframes, K, device)
     retrieval_database = load_retriever(model)
+    gs_cfg = config.get("gaussian_mapping", {})
+    gs_enabled = bool(gs_cfg.get("enabled", False) or args.gs_enable)
+    if gs_enabled:
+        gs_queue = manager.Queue(maxsize=int(gs_cfg.get("queue_size", 4)))
+        gs_proc = mp.Process(
+            target=run_gaussian_mapper,
+            args=(gs_cfg, gs_queue, gs_shared_state),
+        )
+        gs_proc.start()
 
     i = 0
     fps_timer = time.time()
@@ -257,6 +301,8 @@ if __name__ == "__main__":
             frame.update_pointmap(X_init, C_init)
             keyframes.append(frame)
             states.queue_global_optimization(len(keyframes) - 1)
+            if gs_enabled and gs_cfg.get("update_on_keyframes_only", True):
+                enqueue_gs_keyframe(states, keyframes, gs_queue)
             states.set_mode(Mode.TRACKING)
             states.set_frame(frame)
             i += 1
@@ -279,6 +325,25 @@ if __name__ == "__main__":
         if add_new_kf:
             keyframes.append(frame)
             states.queue_global_optimization(len(keyframes) - 1)
+            if gs_enabled and gs_cfg.get("update_on_keyframes_only", True):
+                enqueue_gs_keyframe(states, keyframes, gs_queue)
+                if int(gs_cfg.get("prune_every_n_keyframes", 0)) > 0:
+                    kf_idx = len(keyframes) - 1
+                    if kf_idx > 0 and kf_idx % int(gs_cfg["prune_every_n_keyframes"]) == 0:
+                        try:
+                            gs_queue.put_nowait({"type": "heavy_prune"})
+                        except queue.Full:
+                            pass
+
+        if gs_enabled and torch.cuda.is_available():
+            mem_gb = torch.cuda.memory_allocated() / (1024**3)
+            if mem_gb > float(gs_cfg.get("memory_guard_gb", 7.0)) and bool(
+                gs_cfg.get("heavy_prune_on_memory_guard", True)
+            ):
+                try:
+                    gs_queue.put_nowait({"type": "heavy_prune"})
+                except queue.Full:
+                    pass
 
         run_backend(states, keyframes)
 
@@ -300,6 +365,11 @@ if __name__ == "__main__":
         eval.save_keyframes(
             save_dir / "keyframes" / seq_name, dataset.timestamps, keyframes
         )
+        if gs_enabled and gs_queue is not None:
+            export_format = args.gs_export_format or gs_cfg.get("export_format", "splat")
+            ext = "npz" if export_format == "splat" else "ply"
+            gs_output = save_dir / f"{seq_name}.{ext}"
+            gs_queue.put({"type": "export", "path": str(gs_output), "format": export_format})
     if save_frames:
         savedir = pathlib.Path(f"logs/frames/{datetime_now}")
         savedir.mkdir(exist_ok=True, parents=True)
@@ -309,5 +379,9 @@ if __name__ == "__main__":
             cv2.imwrite(f"{savedir}/{i}.png", frame)
 
     print("done")
+    if gs_queue is not None:
+        gs_queue.put({"type": "shutdown"})
+    if gs_proc is not None:
+        gs_proc.join()
     if not args.no_viz:
         viz.join()

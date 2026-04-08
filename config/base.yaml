@@ -3,6 +3,7 @@ single_thread: False
 dataset:
   subsample: 1
   img_downsample: 1
+  img_size: 512
   center_principle_point: True
 
 matching:
@@ -56,3 +57,16 @@ retrieval:
 reloc:
   min_match_frac: 0.3
   strict: True
+
+gaussian_mapping:
+  enabled: False
+  update_on_keyframes_only: True
+  queue_size: 6
+  pose_sync_mode: keyframe_only
+  export_format: splat # splat, ply
+  mixed_precision: fp16 # fp16, fp32
+  max_gaussians: 500000
+  prune_every_n_keyframes: 5
+  prune_opacity_threshold: 0.01
+  memory_guard_gb: 7.0
+  heavy_prune_on_memory_guard: True

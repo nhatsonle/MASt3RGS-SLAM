@@ -9,6 +9,7 @@ from mast3r_slam.lietorch_utils import as_SE3
 from mast3r_slam.config import config
 from mast3r_slam.geometry import constrain_points_to_ray
 from plyfile import PlyData, PlyElement
+from mast3r_slam.gaussian_export import save_gaussian_ply, save_splat
 
 
 def prepare_savedir(args, dataset):
@@ -104,3 +105,11 @@ def save_ply(filename, points, colors):
     vertex_element = PlyElement.describe(pcd, "vertex")
     ply_data = PlyData([vertex_element], text=False)
     ply_data.write(filename)
+
+
+def save_gaussian_reconstruction(savedir, filename, means, colors):
+    save_gaussian_ply(pathlib.Path(savedir) / filename, means, colors)
+
+
+def save_splat_reconstruction(savedir, filename, means, scales, quats, opacities, colors):
+    save_splat(pathlib.Path(savedir) / filename, means, scales, quats, opacities, colors)

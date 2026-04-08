@@ -1,0 +1,17 @@
+inherit: config/base.yaml
+
+dataset:
+  img_size: 384
+
+gaussian_mapping:
+  enabled: True
+  update_on_keyframes_only: True
+  queue_size: 4
+  pose_sync_mode: keyframe_only
+  export_format: splat
+  mixed_precision: fp16
+  max_gaussians: 400000
+  prune_every_n_keyframes: 5
+  prune_opacity_threshold: 0.01
+  memory_guard_gb: 7.0
+  heavy_prune_on_memory_guard: True

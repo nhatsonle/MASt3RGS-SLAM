@@ -135,6 +135,11 @@ class SharedStates:
         self.global_optimizer_tasks = manager.list()
         self.edges_ii = manager.list()
         self.edges_jj = manager.list()
+        self.gs_last_keyframe_sent = manager.Value("i", -1)
+        self.gs_queue_drops = manager.Value("i", 0)
+        self.gs_mapper_alive = manager.Value("i", 0)
+        self.gs_last_num_gaussians = manager.Value("i", 0)
+        self.gs_last_prune_keyframe = manager.Value("i", -1)
 
         self.feat_dim = 1024
         self.num_patches = h * w // (16 * 16)
@@ -215,6 +220,10 @@ class SharedStates:
     def is_paused(self):
         with self.lock:
             return self.paused.value == 1
+
+    def set_gs_mapper_alive(self, is_alive: bool):
+        with self.lock:
+            self.gs_mapper_alive.value = int(is_alive)
 
 
 class SharedKeyframes:

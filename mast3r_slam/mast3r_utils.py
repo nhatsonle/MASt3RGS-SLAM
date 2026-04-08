@@ -242,7 +242,7 @@ def _resize_pil_image(img, long_edge_size):
 
 
 def resize_img(img, size, square_ok=False, return_transformation=False):
-    assert size == 224 or size == 512
+    assert size in [224, 384, 512]
     # numpy to PIL format
     img = PIL.Image.fromarray(np.uint8(img * 255))
     W1, H1 = img.size
@@ -250,7 +250,7 @@ def resize_img(img, size, square_ok=False, return_transformation=False):
         # resize short side to 224 (then crop)
         img = _resize_pil_image(img, round(size * max(W1 / H1, H1 / W1)))
     else:
-        # resize long side to 512
+        # resize long side to target size (384/512)
         img = _resize_pil_image(img, size)
     W, H = img.size
     cx, cy = W // 2, H // 2
