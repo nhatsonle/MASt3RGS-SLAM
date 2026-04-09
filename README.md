@@ -105,6 +105,15 @@ Run with the RTX 4060 preset in no-viz mode:
 python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060.yaml --no-viz
 ```
 
+Quality profiles for RTX 4060:
+```
+# More stable in WSL2 / lower memory footprint
+python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060_stable.yaml --no-viz --save-as splat_stable
+
+# Sharper output (higher compute/memory)
+python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060_sharp.yaml --no-viz --save-as splat_sharp
+```
+
 Expected outputs:
 - Dense baseline point map: `logs/<run>/<seq>.ply`
 - Gaussian output (default): `logs/<run>/<seq>.splat`
@@ -117,6 +126,7 @@ python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060.yaml 
 At shutdown, the process prints GS telemetry in stdout:
 - `[GS][summary]` with gaussian count, queue drops, prune/memory-guard counters
 - `[GS][train]` with training steps, prune events, and latest render loss
+- `[GS][quality]` with opacity (`alpha_p50`, `alpha_p90`) and scale (`scale_p50`, `scale_p90`) quantiles
 
 ## Downloading Dataset
 ### TUM-RGBD Dataset

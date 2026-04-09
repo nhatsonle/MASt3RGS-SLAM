@@ -2,6 +2,7 @@ import argparse
 import datetime
 import pathlib
 import queue
+import threading
 import sys
 import time
 import cv2
@@ -235,11 +236,15 @@ if __name__ == "__main__":
         )
 
     keyframe_buffer = int(config["dataset"].get("keyframe_buffer", 128))
-    keyframes = SharedKeyframes(manager, h, w, buffer=keyframe_buffer)
-    states = SharedStates(manager, h, w)
+    share_memory = not args.no_viz
+    keyframes = SharedKeyframes(
+        manager, h, w, buffer=keyframe_buffer, share_memory=share_memory
+    )
+    states = SharedStates(manager, h, w, share_memory=share_memory)
     gs_shared_state = create_gaussian_shared_state(manager)
     gs_queue = None
     gs_proc = None
+    gs_thread = None
     gs_additions_enabled = True
 
     if not args.no_viz:
@@ -283,12 +288,22 @@ if __name__ == "__main__":
     gs_cfg = config.get("gaussian_mapping", {})
     gs_enabled = bool(gs_cfg.get("enabled", False) or args.gs_enable)
     if gs_enabled:
-        gs_queue = manager.Queue(maxsize=int(gs_cfg.get("queue_size", 4)))
-        gs_proc = mp.Process(
-            target=run_gaussian_mapper,
-            args=(gs_cfg, gs_queue, gs_shared_state),
-        )
-        gs_proc.start()
+        worker_mode = str(gs_cfg.get("worker_mode", "process")).lower()
+        if worker_mode == "thread":
+            gs_queue = queue.Queue(maxsize=int(gs_cfg.get("queue_size", 4)))
+            gs_thread = threading.Thread(
+                target=run_gaussian_mapper,
+                args=(gs_cfg, gs_queue, gs_shared_state),
+                daemon=True,
+            )
+            gs_thread.start()
+        else:
+            gs_queue = manager.Queue(maxsize=int(gs_cfg.get("queue_size", 4)))
+            gs_proc = mp.Process(
+                target=run_gaussian_mapper,
+                args=(gs_cfg, gs_queue, gs_shared_state),
+            )
+            gs_proc.start()
 
     i = 0
     fps_timer = time.time()
@@ -450,8 +465,17 @@ if __name__ == "__main__":
             f"prune_events={gs_shared_state['prune_events'].value}",
             f"last_loss={gs_shared_state['last_loss'].value:.6f}",
         )
+        print(
+            "[GS][quality]",
+            f"alpha_p50={gs_shared_state['alpha_p50'].value:.4f}",
+            f"alpha_p90={gs_shared_state['alpha_p90'].value:.4f}",
+            f"scale_p50={gs_shared_state['scale_p50'].value:.6f}",
+            f"scale_p90={gs_shared_state['scale_p90'].value:.6f}",
+        )
     if gs_queue is not None:
         gs_queue.put({"type": "shutdown"})
+    if gs_thread is not None:
+        gs_thread.join(timeout=5.0)
     if gs_proc is not None:
         gs_proc.join()
     if not args.no_viz:

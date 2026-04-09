@@ -61,6 +61,7 @@ reloc:
 
 gaussian_mapping:
   enabled: False
+  worker_mode: process # process, thread
   update_on_keyframes_only: True
   input_downsample: 2
   queue_size: 6
@@ -72,6 +73,9 @@ gaussian_mapping:
   max_kf_cache: 8
   lr_means: 1e-3
   lr_feat: 1e-3
+  scale_init: 0.002
+  scale_min: 1e-4
+  scale_max: 5e-2
   prune_every_n_keyframes: 5
   prune_opacity_threshold: 0.01
   memory_guard_gb: 7.0

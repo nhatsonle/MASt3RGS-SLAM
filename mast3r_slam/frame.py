@@ -123,7 +123,9 @@ def create_frame(i, img, T_WC, img_size=512, device="cuda:0"):
 
 
 class SharedStates:
-    def __init__(self, manager, h, w, dtype=torch.float32, device="cuda"):
+    def __init__(
+        self, manager, h, w, dtype=torch.float32, device="cuda", share_memory=True
+    ):
         self.h, self.w = h, w
         self.dtype = dtype
         self.device = device
@@ -146,18 +148,21 @@ class SharedStates:
         self.feat_dim = 1024
         self.num_patches = h * w // (16 * 16)
 
+        def sm(t):
+            return t.share_memory_() if share_memory else t
+
         # fmt:off
         # shared state for the current frame (used for reloc/visualization)
-        self.dataset_idx = torch.zeros(1, device=device, dtype=torch.int).share_memory_()
-        self.img = torch.zeros(3, h, w, device=device, dtype=dtype).share_memory_()
-        self.uimg = torch.zeros(h, w, 3, device="cpu", dtype=dtype).share_memory_()
-        self.img_shape = torch.zeros(1, 2, device=device, dtype=torch.int).share_memory_()
-        self.img_true_shape = torch.zeros(1, 2, device=device, dtype=torch.int).share_memory_()
-        self.T_WC = lietorch.Sim3.Identity(1, device=device, dtype=dtype).data.share_memory_()
-        self.X = torch.zeros(h * w, 3, device=device, dtype=dtype).share_memory_()
-        self.C = torch.zeros(h * w, 1, device=device, dtype=dtype).share_memory_()
-        self.feat = torch.zeros(1, self.num_patches, self.feat_dim, device=device, dtype=dtype).share_memory_()
-        self.pos = torch.zeros(1, self.num_patches, 2, device=device, dtype=torch.long).share_memory_()
+        self.dataset_idx = sm(torch.zeros(1, device=device, dtype=torch.int))
+        self.img = sm(torch.zeros(3, h, w, device=device, dtype=dtype))
+        self.uimg = sm(torch.zeros(h, w, 3, device="cpu", dtype=dtype))
+        self.img_shape = sm(torch.zeros(1, 2, device=device, dtype=torch.int))
+        self.img_true_shape = sm(torch.zeros(1, 2, device=device, dtype=torch.int))
+        self.T_WC = sm(lietorch.Sim3.Identity(1, device=device, dtype=dtype).data)
+        self.X = sm(torch.zeros(h * w, 3, device=device, dtype=dtype))
+        self.C = sm(torch.zeros(h * w, 1, device=device, dtype=dtype))
+        self.feat = sm(torch.zeros(1, self.num_patches, self.feat_dim, device=device, dtype=dtype))
+        self.pos = sm(torch.zeros(1, self.num_patches, 2, device=device, dtype=torch.long))
         # fmt: on
 
     def set_frame(self, frame):
@@ -229,7 +234,16 @@ class SharedStates:
 
 
 class SharedKeyframes:
-    def __init__(self, manager, h, w, buffer=512, dtype=torch.float32, device="cuda"):
+    def __init__(
+        self,
+        manager,
+        h,
+        w,
+        buffer=512,
+        dtype=torch.float32,
+        device="cuda",
+        share_memory=True,
+    ):
         self.lock = manager.RLock()
         self.n_size = manager.Value("i", 0)
 
@@ -241,21 +255,24 @@ class SharedKeyframes:
         self.feat_dim = 1024
         self.num_patches = h * w // (16 * 16)
 
+        def sm(t):
+            return t.share_memory_() if share_memory else t
+
         # fmt:off
-        self.dataset_idx = torch.zeros(buffer, device=device, dtype=torch.int).share_memory_()
-        self.img = torch.zeros(buffer, 3, h, w, device=device, dtype=dtype).share_memory_()
-        self.uimg = torch.zeros(buffer, h, w, 3, device="cpu", dtype=dtype).share_memory_()
-        self.img_shape = torch.zeros(buffer, 1, 2, device=device, dtype=torch.int).share_memory_()
-        self.img_true_shape = torch.zeros(buffer, 1, 2, device=device, dtype=torch.int).share_memory_()
-        self.T_WC = torch.zeros(buffer, 1, lietorch.Sim3.embedded_dim, device=device, dtype=dtype).share_memory_()
-        self.X = torch.zeros(buffer, h * w, 3, device=device, dtype=dtype).share_memory_()
-        self.C = torch.zeros(buffer, h * w, 1, device=device, dtype=dtype).share_memory_()
-        self.N = torch.zeros(buffer, device=device, dtype=torch.int).share_memory_()
-        self.N_updates = torch.zeros(buffer, device=device, dtype=torch.int).share_memory_()
-        self.feat = torch.zeros(buffer, 1, self.num_patches, self.feat_dim, device=device, dtype=dtype).share_memory_()
-        self.pos = torch.zeros(buffer, 1, self.num_patches, 2, device=device, dtype=torch.long).share_memory_()
-        self.is_dirty = torch.zeros(buffer, 1, device=device, dtype=torch.bool).share_memory_()
-        self.K = torch.zeros(3, 3, device=device, dtype=dtype).share_memory_()
+        self.dataset_idx = sm(torch.zeros(buffer, device=device, dtype=torch.int))
+        self.img = sm(torch.zeros(buffer, 3, h, w, device=device, dtype=dtype))
+        self.uimg = sm(torch.zeros(buffer, h, w, 3, device="cpu", dtype=dtype))
+        self.img_shape = sm(torch.zeros(buffer, 1, 2, device=device, dtype=torch.int))
+        self.img_true_shape = sm(torch.zeros(buffer, 1, 2, device=device, dtype=torch.int))
+        self.T_WC = sm(torch.zeros(buffer, 1, lietorch.Sim3.embedded_dim, device=device, dtype=dtype))
+        self.X = sm(torch.zeros(buffer, h * w, 3, device=device, dtype=dtype))
+        self.C = sm(torch.zeros(buffer, h * w, 1, device=device, dtype=dtype))
+        self.N = sm(torch.zeros(buffer, device=device, dtype=torch.int))
+        self.N_updates = sm(torch.zeros(buffer, device=device, dtype=torch.int))
+        self.feat = sm(torch.zeros(buffer, 1, self.num_patches, self.feat_dim, device=device, dtype=dtype))
+        self.pos = sm(torch.zeros(buffer, 1, self.num_patches, 2, device=device, dtype=torch.long))
+        self.is_dirty = sm(torch.zeros(buffer, 1, device=device, dtype=torch.bool))
+        self.K = sm(torch.zeros(3, 3, device=device, dtype=dtype))
         # fmt: on
 
     def __getitem__(self, idx) -> Frame:

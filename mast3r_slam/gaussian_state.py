@@ -5,4 +5,8 @@ def create_gaussian_shared_state(manager):
         "train_steps": manager.Value("i", 0),
         "prune_events": manager.Value("i", 0),
         "last_loss": manager.Value("d", -1.0),
+        "alpha_p50": manager.Value("d", 0.0),
+        "alpha_p90": manager.Value("d", 0.0),
+        "scale_p50": manager.Value("d", 0.0),
+        "scale_p90": manager.Value("d", 0.0),
     }

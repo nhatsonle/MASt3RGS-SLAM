@@ -24,6 +24,11 @@ def _to_numpy(t):
     return np.asarray(t)
 
 
+def _logit(x, eps=1e-4):
+    x = torch.clamp(x, eps, 1.0 - eps)
+    return torch.log(x / (1.0 - x))
+
+
 class GaussianMapper:
     def __init__(self, cfg, state_dict):
         self.cfg = cfg
@@ -47,18 +52,24 @@ class GaussianMapper:
         self.optim_steps_per_kf = int(cfg.get("optim_steps_per_kf", 5))
         self.max_kf_cache = int(cfg.get("max_kf_cache", 8))
         self.owner_kf = torch.empty((0,), device=self.device, dtype=torch.long)
+        self.scale_init = float(cfg.get("scale_init", 0.002))
+        self.scale_min = float(cfg.get("scale_min", 1e-4))
+        self.scale_max = float(cfg.get("scale_max", 0.05))
 
     def _transform_points(self, T, X):
         if T.ndim == 3:
             T = T[0]
-        R = T[:3, :3]
-        t = T[:3, 3]
+        # Keep world points in float32 to avoid assignment dtype mismatch.
+        X = X.to(torch.float32)
+        R = T[:3, :3].to(torch.float32)
+        t = T[:3, 3].to(torch.float32)
         return (X @ R.transpose(0, 1)) + t
 
     def _prune(self, opacity_threshold):
         if self.opacities.numel() == 0:
             return
-        keep = self.opacities[:, 0] >= opacity_threshold
+        alpha = torch.sigmoid(self.opacities[:, 0].float())
+        keep = alpha >= opacity_threshold
         self.means = self.means[keep]
         self.colors = self.colors[keep]
         self.opacities = self.opacities[keep]
@@ -71,8 +82,23 @@ class GaussianMapper:
         # Heavy prune keeps only high-opacity half.
         if self.opacities.numel() == 0:
             return
-        quantile = float(torch.quantile(self.opacities[:, 0].float(), 0.5).item())
+        alpha = torch.sigmoid(self.opacities[:, 0].float())
+        quantile = float(torch.quantile(alpha, 0.5).item())
         self._prune(max(self.cfg["prune_opacity_threshold"], quantile))
+
+    def _update_quality_stats(self):
+        if self.opacities.numel() == 0:
+            self.state["alpha_p50"].value = 0.0
+            self.state["alpha_p90"].value = 0.0
+            self.state["scale_p50"].value = 0.0
+            self.state["scale_p90"].value = 0.0
+            return
+        alpha = torch.sigmoid(self.opacities[:, 0].float())
+        scale_mag = torch.mean(torch.clamp(self.scales.float(), self.scale_min, self.scale_max), dim=1)
+        self.state["alpha_p50"].value = float(torch.quantile(alpha, 0.5).item())
+        self.state["alpha_p90"].value = float(torch.quantile(alpha, 0.9).item())
+        self.state["scale_p50"].value = float(torch.quantile(scale_mag, 0.5).item())
+        self.state["scale_p90"].value = float(torch.quantile(scale_mag, 0.9).item())
 
     def _build_intrinsics(self, h, w):
         # Weak-prior pinhole for raster training if calibrated K is unavailable.
@@ -124,7 +150,7 @@ class GaussianMapper:
                     rgb, _, _ = self.gs_rasterization(
                         means=means,
                         quats=quats,
-                        scales=torch.clamp(scales, 1e-4, 1.0),
+                        scales=torch.clamp(scales, self.scale_min, self.scale_max),
                         opacities=torch.sigmoid(opacities),
                         colors=torch.clamp(colors, 0.0, 1.0),
                         viewmats=viewmat,
@@ -144,8 +170,8 @@ class GaussianMapper:
 
         self.means = means.detach().float()
         self.colors = torch.clamp(colors.detach(), 0.0, 1.0).to(self.dtype)
-        self.opacities = opacities.detach().to(self.dtype)
-        self.scales = torch.clamp(scales.detach(), 1e-4, 1.0).to(self.dtype)
+        self.opacities = opacities.detach().to(self.dtype)  # stored as logits
+        self.scales = torch.clamp(scales.detach(), self.scale_min, self.scale_max).to(self.dtype)
         self.quats = quats.detach().to(self.dtype)
 
     def _append_keyframe(self, msg):
@@ -178,9 +204,11 @@ class GaussianMapper:
             X, C, rgb = X[sel], C[sel], rgb[sel]
         self.means = torch.cat([self.means, X], dim=0)
         self.colors = torch.cat([self.colors, rgb], dim=0)
-        self.opacities = torch.cat([self.opacities, torch.clamp(C, 0.0, 1.0)], dim=0)
+        C_prob = torch.clamp(C.float(), 1e-4, 1.0 - 1e-4)
+        opacity_logits = _logit(C_prob).to(self.dtype)
+        self.opacities = torch.cat([self.opacities, opacity_logits], dim=0)
         self.scales = torch.cat(
-            [self.scales, torch.full((X.shape[0], 3), 0.01, device=self.device, dtype=self.dtype)],
+            [self.scales, torch.full((X.shape[0], 3), self.scale_init, device=self.device, dtype=self.dtype)],
             dim=0,
         )
         q = torch.zeros((X.shape[0], 4), device=self.device, dtype=self.dtype)
@@ -259,6 +287,7 @@ class GaussianMapper:
 
             self.state["num_gaussians"].value = int(self.means.shape[0])
             self.state["mapper_alive"].value = 1
+            self._update_quality_stats()
 
 
 def run_gaussian_mapper(cfg, task_queue, shared_state):
