@@ -11,14 +11,14 @@ gaussian_mapping:
   pose_sync_mode: keyframe_only
   export_format: splat
   mixed_precision: fp16
-  max_gaussians: 200000
+  max_gaussians: 300000
   optim_steps_per_kf: 2
   max_kf_cache: 4
   lr_means: 8e-4
   lr_feat: 8e-4
-  scale_init: 0.002
-  scale_min: 1e-4
-  scale_max: 3e-2
+  scale_init: 0.0015
+  scale_min: 8e-5
+  scale_max: 2e-2
   prune_every_n_keyframes: 5
   prune_opacity_threshold: 0.01
   memory_guard_gb: 7.0

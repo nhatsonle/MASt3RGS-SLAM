@@ -471,6 +471,9 @@ if __name__ == "__main__":
             f"alpha_p90={gs_shared_state['alpha_p90'].value:.4f}",
             f"scale_p50={gs_shared_state['scale_p50'].value:.6f}",
             f"scale_p90={gs_shared_state['scale_p90'].value:.6f}",
+            f"active_gaussians={gs_shared_state['active_gaussians'].value}",
+            f"culled_gaussians={gs_shared_state['culled_gaussians'].value}",
+            f"soft_prune_candidates={gs_shared_state['soft_prune_candidates'].value}",
         )
     if gs_queue is not None:
         gs_queue.put({"type": "shutdown"})

@@ -81,3 +81,11 @@ gaussian_mapping:
   memory_guard_gb: 7.0
   memory_resume_gb: 6.5
   heavy_prune_on_memory_guard: True
+  frustum_culling:
+    enabled: True
+    near: 0.05
+    far: 20.0
+    pixel_margin: 24
+    active_cap: 60000
+    stale_steps: 80
+    soft_prune_alpha: 0.02

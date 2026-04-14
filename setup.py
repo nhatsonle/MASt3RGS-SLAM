@@ -1,12 +1,12 @@
-from pathlib import Path
 from setuptools import setup
 
 import torch
-from torch.utils.cpp_extension import BuildExtension, CppExtension
+from torch.utils.cpp_extension import BuildExtension, CppExtension, CUDA_HOME
 import os
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-has_cuda = torch.cuda.is_available()
+force_cuda = os.environ.get("FORCE_CUDA", "0") == "1"
+has_cuda = force_cuda or (CUDA_HOME is not None)
 
 include_dirs = [
     os.path.join(ROOT, "mast3r_slam/backend/include"),
@@ -44,7 +44,15 @@ if has_cuda:
         )
     ]
 else:
-    print("CUDA not found, cannot compile backend!")
+    print("CUDA toolkit not found. Building CPU backend extension.")
+    ext_modules = [
+        CppExtension(
+            "mast3r_slam_backends",
+            include_dirs=include_dirs,
+            sources=sources,
+            extra_compile_args=extra_compile_args["cxx"],
+        )
+    ]
 
 setup(
     ext_modules=ext_modules,

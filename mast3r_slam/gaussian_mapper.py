@@ -55,6 +55,18 @@ class GaussianMapper:
         self.scale_init = float(cfg.get("scale_init", 0.002))
         self.scale_min = float(cfg.get("scale_min", 1e-4))
         self.scale_max = float(cfg.get("scale_max", 0.05))
+        frustum_cfg = cfg.get("frustum_culling", {})
+        self.frustum_enabled = bool(frustum_cfg.get("enabled", True))
+        self.frustum_near = float(frustum_cfg.get("near", 0.05))
+        self.frustum_far = float(frustum_cfg.get("far", 20.0))
+        self.frustum_margin = float(frustum_cfg.get("pixel_margin", 24))
+        self.frustum_active_cap = int(frustum_cfg.get("active_cap", 60000))
+        self.stale_steps = int(frustum_cfg.get("stale_steps", 80))
+        self.soft_prune_alpha = float(frustum_cfg.get("soft_prune_alpha", 0.02))
+        self.global_step = 0
+        self.seen_count = torch.empty((0,), device=self.device, dtype=torch.int32)
+        self.outside_streak = torch.empty((0,), device=self.device, dtype=torch.int32)
+        self.last_seen_step = torch.empty((0,), device=self.device, dtype=torch.int32)
 
     def _transform_points(self, T, X):
         if T.ndim == 3:
@@ -76,6 +88,9 @@ class GaussianMapper:
         self.scales = self.scales[keep]
         self.quats = self.quats[keep]
         self.owner_kf = self.owner_kf[keep]
+        self.seen_count = self.seen_count[keep]
+        self.outside_streak = self.outside_streak[keep]
+        self.last_seen_step = self.last_seen_step[keep]
         self.state["prune_events"].value += 1
 
     def _heavy_prune(self):
@@ -99,6 +114,56 @@ class GaussianMapper:
         self.state["alpha_p90"].value = float(torch.quantile(alpha, 0.9).item())
         self.state["scale_p50"].value = float(torch.quantile(scale_mag, 0.5).item())
         self.state["scale_p90"].value = float(torch.quantile(scale_mag, 0.9).item())
+        soft_candidates = (self.outside_streak >= self.stale_steps) & (alpha < self.soft_prune_alpha)
+        self.state["soft_prune_candidates"].value = int(soft_candidates.sum().item())
+
+    def _compute_visible_mask(self, T_WC, K, h, w):
+        if self.means.shape[0] == 0:
+            return torch.zeros((0,), device=self.device, dtype=torch.bool)
+        if T_WC.ndim == 3:
+            T_WC = T_WC[0]
+        T_CW = torch.linalg.inv(T_WC)
+        R = T_CW[:3, :3]
+        t = T_CW[:3, 3]
+        Xc = self.means @ R.transpose(0, 1) + t
+        z = Xc[:, 2]
+        valid_z = (z > self.frustum_near) & (z < self.frustum_far)
+        z_safe = torch.clamp(z, min=1e-6)
+        u = K[0, 0] * (Xc[:, 0] / z_safe) + K[0, 2]
+        v = K[1, 1] * (Xc[:, 1] / z_safe) + K[1, 2]
+        margin = self.frustum_margin
+        valid_uv = (
+            (u >= -margin)
+            & (u < (w + margin))
+            & (v >= -margin)
+            & (v < (h + margin))
+        )
+        return valid_z & valid_uv
+
+    def _select_active_idx(self, visible_mask):
+        if visible_mask.numel() == 0:
+            return torch.zeros((0,), device=self.device, dtype=torch.long)
+        active_idx = torch.where(visible_mask)[0]
+        cap = self.frustum_active_cap
+        if cap > 0 and active_idx.numel() > cap:
+            alpha = torch.sigmoid(self.opacities[active_idx, 0].float())
+            top = torch.topk(alpha, k=cap).indices
+            active_idx = active_idx[top]
+        return active_idx
+
+    def _update_visibility_stats(self, active_idx):
+        if self.means.shape[0] == 0:
+            self.state["active_gaussians"].value = 0
+            self.state["culled_gaussians"].value = 0
+            return
+        self.outside_streak += 1
+        if active_idx.numel() > 0:
+            self.outside_streak[active_idx] = 0
+            self.seen_count[active_idx] += 1
+            self.last_seen_step[active_idx] = self.global_step
+        active = int(active_idx.numel())
+        self.state["active_gaussians"].value = active
+        self.state["culled_gaussians"].value = int(self.means.shape[0] - active)
 
     def _build_intrinsics(self, h, w):
         # Weak-prior pinhole for raster training if calibrated K is unavailable.
@@ -126,11 +191,20 @@ class GaussianMapper:
         viewmat = torch.linalg.inv(T_WC).unsqueeze(0)
         K = self._build_intrinsics(h, w).unsqueeze(0)
 
-        means = torch.nn.Parameter(self.means)
-        colors = torch.nn.Parameter(self.colors)
-        opacities = torch.nn.Parameter(self.opacities)
-        scales = torch.nn.Parameter(self.scales)
-        quats = torch.nn.Parameter(self.quats)
+        if self.frustum_enabled:
+            visible_mask = self._compute_visible_mask(T_WC, K[0], h, w)
+            active_idx = self._select_active_idx(visible_mask)
+        else:
+            active_idx = torch.arange(self.means.shape[0], device=self.device)
+        self._update_visibility_stats(active_idx)
+        if active_idx.numel() == 0:
+            return
+
+        means = torch.nn.Parameter(self.means[active_idx].clone())
+        colors = torch.nn.Parameter(self.colors[active_idx].clone())
+        opacities = torch.nn.Parameter(self.opacities[active_idx].clone())
+        scales = torch.nn.Parameter(self.scales[active_idx].clone())
+        quats = torch.nn.Parameter(self.quats[active_idx].clone())
         optimizer = torch.optim.Adam(
             [
                 {"params": [means], "lr": self.lr_means},
@@ -164,15 +238,16 @@ class GaussianMapper:
                 optimizer.step()
                 self.state["last_loss"].value = float(loss.detach().float().item())
                 self.state["train_steps"].value += 1
+                self.global_step += 1
         except Exception:
             # Keep SLAM alive if gsplat API/runtime differs across versions.
             return
 
-        self.means = means.detach().float()
-        self.colors = torch.clamp(colors.detach(), 0.0, 1.0).to(self.dtype)
-        self.opacities = opacities.detach().to(self.dtype)  # stored as logits
-        self.scales = torch.clamp(scales.detach(), self.scale_min, self.scale_max).to(self.dtype)
-        self.quats = quats.detach().to(self.dtype)
+        self.means[active_idx] = means.detach().float()
+        self.colors[active_idx] = torch.clamp(colors.detach(), 0.0, 1.0).to(self.dtype)
+        self.opacities[active_idx] = opacities.detach().to(self.dtype)  # stored as logits
+        self.scales[active_idx] = torch.clamp(scales.detach(), self.scale_min, self.scale_max).to(self.dtype)
+        self.quats[active_idx] = quats.detach().to(self.dtype)
 
     def _append_keyframe(self, msg):
         kf_id = int(msg["keyframe_id"])
@@ -221,6 +296,13 @@ class GaussianMapper:
             [self.owner_kf, torch.full((X.shape[0],), kf_id, device=self.device, dtype=torch.long)],
             dim=0,
         )
+        zeros_i = torch.zeros((X.shape[0],), device=self.device, dtype=torch.int32)
+        self.seen_count = torch.cat([self.seen_count, zeros_i], dim=0)
+        self.outside_streak = torch.cat([self.outside_streak, zeros_i], dim=0)
+        init_seen = torch.full(
+            (X.shape[0],), int(self.global_step), device=self.device, dtype=torch.int32
+        )
+        self.last_seen_step = torch.cat([self.last_seen_step, init_seen], dim=0)
         self.kf_cache[kf_id] = {
             "img": torch.as_tensor(_to_numpy(msg["uimg"]), device="cpu", dtype=torch.float32),
             "T_WC": torch.as_tensor(_to_numpy(msg["T_WC"]), device="cpu", dtype=torch.float32),
@@ -258,7 +340,14 @@ class GaussianMapper:
         scales = self.scales.detach().float().cpu().numpy()
         quats = self.quats.detach().float().cpu().numpy()
         if export_format == "ply":
-            save_gaussian_ply(out_path, means, colors)
+            save_gaussian_ply(
+                out_path,
+                means,
+                colors,
+                scales=scales,
+                quats=quats,
+                opacities=opacities,
+            )
             return
         save_splat(out_path, means, scales, quats, opacities, colors)
 
