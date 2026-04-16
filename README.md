@@ -126,7 +126,12 @@ python main.py --dataset <path/to/video>.mp4 --config config/gaussian_4060.yaml 
 At shutdown, the process prints GS telemetry in stdout:
 - `[GS][summary]` with gaussian count, queue drops, prune/memory-guard counters
 - `[GS][train]` with training steps, prune events, and latest render loss
-- `[GS][quality]` with opacity (`alpha_p50`, `alpha_p90`) and scale (`scale_p50`, `scale_p90`) quantiles
+- `[GS][quality]` with opacity (`alpha_p50`, `alpha_p90`) and scale (`scale_p50`, `scale_p90`) quantiles, plus visibility stats (`active_gaussians`, `culled_gaussians`, `soft_prune_candidates`)
+
+Frustum culling is enabled by default in `gaussian_mapping.frustum_culling` (see `config/base.yaml`):
+- `near`, `far`, `pixel_margin`: camera frustum constraints
+- `active_cap`: cap active gaussians per training step (top opacity priority)
+- `stale_steps`, `soft_prune_alpha`: track long-unseen, low-opacity gaussians for soft-prune candidates
 
 ## Downloading Dataset
 ### TUM-RGBD Dataset

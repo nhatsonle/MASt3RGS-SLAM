@@ -2,7 +2,7 @@
 
 - **Repo/branch**: `windows`
 - **HEAD**: `88376cd`
-- **Cập nhật**: 2026-04-13
+- **Cập nhật**: 2026-04-14
 
 Tài liệu này tổng hợp các thay đổi/cải tiến đã được triển khai so với MASt3R-SLAM gốc, bao gồm kiến trúc mới, module mới, cấu hình mới, tối ưu phần cứng/WSL2, thay đổi chất lượng `.splat`, và các lệnh chạy/kiểm tra.
 
@@ -23,6 +23,7 @@ Tài liệu này tổng hợp các thay đổi/cải tiến đã được triể
 | **Multiprocessing** | `viz` process + shared-memory tensors | Thêm **GS worker mode**: `process` hoặc `thread`; khi `--no-viz` có thể **tắt share_memory_()** để ổn định WSL2 |
 | **Chống OOM** | Không có guard riêng cho mapping | Thêm: max gaussians, prune định kỳ, heavy prune, VRAM guard/resume, downsample GS input, queue bounded |
 | **Chất lượng GS** | N/A | Sửa **opacity-logit** pipeline, scale init/clamp, quality telemetry (alpha/scale quantiles) |
+| **Tối ưu train-time GS** | N/A | Thêm **frustum culling** để chỉ train Gaussian nằm trong FOV, có `active_cap` + thống kê active/culled |
 
 ---
 
@@ -105,6 +106,22 @@ Tài liệu này tổng hợp các thay đổi/cải tiến đã được triể
   - pos (3×float32) + scale (3×float32) + RGBA (4×uint8) + quat (4×uint8)
 - Alpha export dùng `sigmoid(opacity_logit)`.
 
+### 4.4 Frustum culling (giảm compute + ổn định chất lượng)
+
+- **Mục tiêu**: chỉ optimize các Gaussian đang nằm trong camera frustum ở keyframe mới nhất, thay vì train toàn bộ map mỗi bước.
+- **Cấu hình**: `gaussian_mapping.frustum_culling` trong `config/base.yaml`:
+  - `enabled`, `near`, `far`, `pixel_margin`
+  - `active_cap` (giới hạn số Gaussian active theo top-opacity)
+  - `stale_steps`, `soft_prune_alpha` (đánh dấu candidate cho soft prune khi lâu không nhìn thấy + alpha thấp)
+- **Hiệu quả runtime**:
+  - giảm số tham số được đưa vào optimizer/rasterizer mỗi vòng train
+  - giảm biến động VRAM khi map tăng lớn
+  - giữ ưu tiên tối ưu vùng đang quan sát thay vì vùng ngoài khung nhìn
+- **Telemetry liên quan** (`[GS][quality]`):
+  - `active_gaussians`
+  - `culled_gaussians`
+  - `soft_prune_candidates`
+
 ---
 
 ## 5) Tối ưu phần cứng / WSL2 đã triển khai
@@ -164,7 +181,14 @@ Tài liệu này tổng hợp các thay đổi/cải tiến đã được triể
 - [ ] Scale không quá lớn: `scale_p90` không vượt quá `scale_max`
 - [ ] `.splat` mở được trong SuperSplat
 
-### E. WSL2 ổn định
+### E. Frustum culling hoạt động
+
+- [ ] `gaussian_mapping.frustum_culling.enabled: True`
+- [ ] `active_gaussians` nhỏ hơn đáng kể so với `num_gaussians` khi scene lớn
+- [ ] `culled_gaussians` tăng/giảm theo góc nhìn camera
+- [ ] `soft_prune_candidates` tăng khi có nhiều Gaussian lâu không còn trong FOV
+
+### F. WSL2 ổn định
 
 - [ ] Khi `--no-viz`: `share_memory=False` đang bật (xem `main.py`)
 - [ ] Dùng `worker_mode: thread` nếu process gây disconnect
